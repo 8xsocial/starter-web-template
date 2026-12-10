@@ -54,7 +54,7 @@ ones:
     (see redact).
 """
 
-import sys, os, re, json, glob, hashlib, subprocess, uuid
+import sys, os, re, json, glob, hashlib, subprocess, uuid, difflib
 from datetime import datetime, timedelta, timezone
 
 LONG_WORDS = 100  # a prompt longer than this counts as "long content"
@@ -144,8 +144,9 @@ def author_for(cwd):
 # Logs are committed and pushed, so redact() blanks everything any 8x session logger
 # ever blanked: the union of every old logger's rules (both orgs, 2026-12-10), the
 # stricter one where two overlap, plus src/server/db-access/redact.ts. A garbled
-# line is a nuisance, a committed credential is an incident. Where an old rule
-# would also blank ordinary prose, the merged one keeps a guard, said where it is.
+# line is a nuisance, a committed credential is an incident. Each old rule is kept at
+# its literal floor (its shortest length and plainest characters), even where that
+# also blanks ordinary prose; a guard keeps only what no old rule matched.
 #
 # Each rule is (trigger, pattern, replacement) and runs only on a text holding its
 # trigger (a lowercase trigger is matched case-insensitively, a tuple means any of
@@ -174,13 +175,13 @@ SHAPE_RULES = [
     _rule("xapp-", r"\bxapp-[A-Za-z0-9-]{10,}"),
     # Stripe and RevenueCat secret keys, with or without live_/test_ [peptide, xplays, campaigns].
     _rule("k_", r"\b[srp]k_(?:live|test)_[A-Za-z0-9_-]{8,}|\b[srp]k_[A-Za-z0-9]{16,}"),
-    # Every sk- key: OpenAI legacy, proj-, admin- and svcacct-, Anthropic, OpenRouter [a trial repo; another
-    # for a bare sk-or]. A key has a digit or a capital, and a \b before it: the old rules
-    # without them would also blank "desk-booking-calendar-view.tsx".
-    _rule("sk-", r"\bsk-or[^\s\"`]*|\bsk-(?=[\w-]*[0-9A-Z])[A-Za-z0-9_-]{8,}"),
+    # Every sk- key: OpenAI legacy, proj-, admin- and svcacct-, Anthropic, OpenRouter, from 8
+    # characters [a trial repo], and from 20 inside a word, as in desk-booking-calendar-view
+    # [reddit, twitter, truth-or-dare]; sk-or wherever it is [another trial repo].
+    _rule("sk-", r"sk-or[^\s\"`]*|\bsk-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{20,}"),
     _rule(("pk-", "rk-"), r"\b[pr]k-[A-Za-z0-9]{16,}"),
     _rule("whsec_", r"\bwhsec_[A-Za-z0-9+/=_-]{8,}"),
-    _rule(("gh", "github_pat_"), r"\bgh[pousr]_[A-Za-z0-9]{16,}|\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    _rule(("gh", "github_pat_"), r"\bgh[pousr]_[A-Za-z0-9_-]{8,}|\bgithub_pat_[A-Za-z0-9_-]{8,}"),  # 8 [kaleidly]
     _rule("AIza", r"\bAIza[0-9A-Za-z_-]{8,}"),
     _rule("ya29.", r"\bya29\.[0-9A-Za-z._-]{20,}"),
     _rule("1//0", r"\b1//0[A-Za-z0-9_-]{30,}"),
@@ -192,15 +193,15 @@ SHAPE_RULES = [
     _rule("postgres", r"\bpostgres(?:ql)?://\S+"),
     _rule("://", r"\b(?:mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)://[^\s\"'`]+"),  # [hiring]
     _rule("Bearer", r"\bBearer\s+[A-Za-z0-9_.~+/=-]{16,}"),
-    _rule("sb", r"\bsb(?:p|_secret|_publishable)[_-][A-Za-z0-9_-]{8,}"),
+    _rule("sb", r"sb_secret[_-][A-Za-z0-9_-]+|\bsb(?:p|_publishable)[_-][A-Za-z0-9_-]{8,}"),  # sb_secret_ from 1 [a trial repo]
     _rule("vercel_", r"\bvercel_[A-Za-z0-9_]{20,}"),
     _rule("api.vercel.com", r"api\.vercel\.com/v1/integrations/deploy/[A-Za-z0-9_]+/[A-Za-z0-9_-]+"),
     # A Postgres password verifier (pg_authid.rolpassword): SCRAM, and the md5 form.
     _rule("SCRAM", r"SCRAM-SHA-256\$\d+:[A-Za-z0-9+/=$:]*"),
     _rule("md5", r"\bmd5[0-9a-f]{32}\b"),
-    _rule("re_", r"\bre_(?=[\w-]*[0-9A-Z])[A-Za-z0-9_-]{8,}"),  # Resend [kaleidly], but not re_render_helpers.ts
+    _rule("re_", r"\bre_[A-Za-z0-9_-]{8,}|re_[A-Za-z0-9]{20,}"),  # Resend from 8 [kaleidly], inside a word from 20 [reddit]
     _rule("sntry", r"\bsntry[su]_[A-Za-z0-9+/=_.-]{12,}"),
-    _rule("ph", r"\bph[acrsx]_[A-Za-z0-9]{20,}"),  # PostHog
+    _rule("ph", r"\bph[acrsx]_[A-Za-z0-9_-]{8,}"),  # PostHog, from 8 [kaleidly]
     _rule(("appl_", "goog_", "amzn_", "strp_"), r"\b(?:appl|goog|amzn|strp)_[A-Za-z0-9]{16,}"),  # RevenueCat
     _rule("8xs_", r"\b8xs_[A-Za-z0-9_-]{8,}"),  # 8xSend
     _rule("tr_", r"\btr_(?:dev|prod|preview)_[A-Za-z0-9_-]{8,}"),  # Trigger.dev
@@ -222,34 +223,38 @@ SHAPE_RULES = [
     _rule((), r"(?<![A-Za-z0-9_-])[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}(?![A-Za-z0-9_-])"),
 ]
 
-# A value that is a reference or a placeholder, not a secret: `$VAR`, `${X}`,
-# process.env.X, another CONSTANT_NAME (or the next NAME= after an empty one), <your-key>,
-# an earlier mask, punctuation (`**NAME:**`) [yap ASSIGN_KEEP, check-secrets].
-REFERENCE_RE = re.compile(r"(?:[\[$<{%|\\]|process\.env|os\.environ|getenv|import\.meta|Deno\.env|[\w.]*\(|[A-Z][A-Z0-9]*_[A-Z0-9_]*=?$"
-                          r"|[^A-Za-z0-9]*$|(?i:your[_-]|paste[_-]|changeme|placeholder|example|xxx))")
-# A word, words joined by hyphens ("read-only"), or a number or a range of them ("120-134").
+# After an env-style NAME, every value of 6+ characters goes, whatever it is: a word, a number,
+# a reference ($STRIPE_SECRET, process.env.X) or a placeholder [mate, yap, peptide, kaleidly,
+# truth-or-dare, signals]; under 6, a number or a reference stays (ACCESS_TOKEN_TTL=3600, TOKEN=$X,
+# `**NAME:**`). In any case, the same from 6 after a name ending in key, token, secret, password,
+# pwd, credential or passphrase [a trial repo]. After any other name a plain word or number stays
+# under 8 characters ("max_tokens: 150000"), and from 8 when nothing marks it as a value: no digit,
+# no capital inside, under 20 characters, and no token, secret or API, access, private, ingest or
+# manage key or service role in the name ("Bypass: Handling") [peptide, v6.1, db-access]. No old
+# rule blanked those. After a password's name nothing stays.
+PAIR_FLOOR = 6
+REFERENCE_RE = re.compile(r"[\[$<{%|\\]|[^A-Za-z0-9]*$")
+NUMBER_RE = re.compile(r"\d+(?:[-:,./]\d+)*")
 PLAIN_WORD_RE = re.compile(r"[A-Za-z][a-z]*(?:-[a-z]+)*|\d+(?:[-:,./]\d+)*")
 PASSWORD_NAME_RE = re.compile(r"passw(?:or)?d|pwd|passphrase|bypass[_-]?code", re.I)  # a bypass code is digits [yap]
-V61_NAME_RE = re.compile(r"pass(?:word|wd)?|pwd|token|secret|api[_-]?key|credential", re.I)
+END_NAME_RE = re.compile(r"(?:key|token|secret|pwd|credentials?)[\s'\"`\\\]:=>]*$", re.I)
+VALUE_NAME_RE = re.compile(r"token|secret|(?:api|access|private|ingest|manage)[_-]?key|service[_-]?role", re.I)
 
-def _pair(m, plain_ok):
-    """A credential-named key's value, masked unless it is a reference; after a key
-    that is not a password's, a number stays, and a plain word too when plain_ok, so
-    "token: handling" and "max_tokens: 150000" read as written. Always masked when it
-    has 8+ characters and a digit, a capital inside it or 20+ characters, after a key
-    the logger before this one knew (pass, token, secret, api_key, credential)."""
-    value = m.group(2).rstrip("\\")  # the escape before a JSON-in-JSON closing quote
-    before = len(value) >= 8 and V61_NAME_RE.search(m.group(1)) and (
-        any(c.isdigit() for c in value) or any(c.isupper() for c in value[1:]) or len(value) >= 20)
-    keep = not before and (REFERENCE_RE.match(value) or (
-        not PASSWORD_NAME_RE.search(m.group(1)) and PLAIN_WORD_RE.fullmatch(value) and (plain_ok or value[0].isdigit())))
-    return m.group(0) if keep else m.group(1) + MASK
+def _pair(m, words=False):
+    name, value = m.group(1), m.group(2).rstrip("\\")  # the escape before a JSON-in-JSON closing quote
+    if PASSWORD_NAME_RE.search(name):
+        return m.group(1) + MASK
+    if len(value) < PAIR_FLOOR and (REFERENCE_RE.match(value) or NUMBER_RE.fullmatch(value)):
+        return m.group(0)
+    plain = words and PLAIN_WORD_RE.fullmatch(value) and not END_NAME_RE.search(name) and (len(value) < 8 or not (
+        VALUE_NAME_RE.search(name) or len(value) >= 20 or any(c.isdigit() for c in value) or any(c.isupper() for c in value[1:])))
+    return m.group(0) if plain else m.group(1) + MASK
 
 # A credential-named key and its value, however the pair is written: KEY=value,
-# "KEY": "value", key: value, key => value, inside JSON held in a JSON string (a
+# "KEY": "value", key: value, key => value, [key]: value, inside JSON held in a JSON string (a
 # backslash before every quote; a backslash before anything else is the value's: `\n`,
 # a grep's `\|`). Bounded name runs, so a long run costs linear time.
-_PAIR_TAIL = r"(?:\\*['\"`]){0,8}\s*(?:=>|[:=])\s*(?:\\*['\"`]){0,8})(?![\\'\"`]*\[(?:REDACTED|redacted)\])([^\s'\"`,;)}\]]{%s,})"
+_PAIR_TAIL = r"(?:\\*['\"`]){0,8}\]?\s*(?:=>|[:=])\s*(?:\\*['\"`]){0,8})(?![\\'\"`]*\[(?:REDACTED|redacted)\])([^\s'\"`,;)}\]]{%s,})"
 ENV_NAME = (r"[A-Z0-9_]{0,60}(?:KEY|SECRET|TOKEN|PASS|PWD|CREDENTIAL|AUTHORIZATION|DSN|DATABASE_URL|DB_URL|DIRECT_URL"
             r"|CONNECTION_STRING|WEBHOOK|SERVICE_ROLE)[A-Z0-9_]{0,30}")
 CONTEXT_RULES = [
@@ -262,24 +267,22 @@ CONTEXT_RULES = [
     # scheme://user:password@host, the password to the last @ before the path [a trial repo].
     _rule("://", r"(://[^\s:/@]*:)(?:[^\s/]+|[^\s@]+)(@)", r"\1" + MASK + r"\2"),
     # scheme://<token>@host, a token as the user [check-secrets].
-    _rule("://", r"(://)(?=[^\s/:@]*\d)(?=[^\s/:@]*[A-Za-z])[^\s/:@]{16,}(@)", r"\1" + MASK + r"\2"),
-    # Authorization: Bot <x> and the other schemes, and the scheme alone [creatorlab,
-    # peptide, csp, check-secrets]. "basic setup" and "token TTLs" stay: the value must
-    # look like one (a digit or a capital inside it), and after Bot or Token run 16+.
+    _rule("://", r"(://)[^\s/:@]{16,}(@)", r"\1" + MASK + r"\2"),
+    # Authorization: Bot <x> and the other schemes, and the scheme alone: Bearer or Basic and
+    # 8+ characters [a trial repo, creatorlab, peptide, csp], Bot or Token and 16+ [check-secrets].
     _rule("authorization", r"(\bAuthorization['\"`]?\s*[:=]\s*['\"`]?(?:Bot|Token|Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}",
           r"\1" + MASK, re.I),
-    _rule(("bearer", "basic"), r"(\b(?:bearer|basic)\s+)(?=[A-Za-z0-9._~+/=-]*(?:\d|[a-z][A-Z]))[A-Za-z0-9._~+/=-]{8,}",
+    _rule(("bearer", "basic"), r"(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}",
           r"\1" + MASK, re.I),
-    _rule(("bot", "token"), r"(\b(?:bot|token)\s+)(?=[A-Za-z0-9._~+/=-]*\d)(?=[A-Za-z0-9._~+/=-]*[A-Za-z])[A-Za-z0-9._~+/=-]{16,}",
+    _rule(("bot", "token"), r"(\b(?:bot|token)\s+)[A-Za-z0-9._~+/=-]{16,}",
           r"\1" + MASK, re.I),
     _rule("--pass", r"(?<![\w-])(--pass(?:word|wd)?[=\s]\s*['\"`]?)[^\s'\"`]{6,}", r"\1" + MASK),
-    # A password handed over in prose: "pass hunter2two", "the password is hunter24".
-    # A digit in it keeps "pass through" readable [gmeet, linkedin, reddit, mate]; so does
-    # what no password looks like, "tests pass (14/14)", and $PWD.
-    _rule(("pass", "pwd"), r"(?<!\$)\b(pass(?:word|phrase)?|pwd)(\s+)(?![(\[<{]|\d+/\d+)(?=\S*\d)\S{8,}", r"\1\2" + MASK, re.I),
+    # A password handed over in prose: "pass hunter2two", "the password is hunter24". A
+    # digit in it keeps "pass through" readable, as in every old rule [gmeet, linkedin, reddit, mate].
+    _rule(("pass", "pwd"), r"\b(pass(?:word|phrase)?|pwd)(\s+)(?=\S*\d)\S{8,}", r"\1\2" + MASK, re.I),
     _rule(("pass", "pwd"), r"\b(password|passwd|pwd)(\s*(?:is|=|:)\s*)(?![\[<{(])(?=[^\s,;]*\d)[^\s,;]{4,}", r"\1\2" + MASK, re.I),
     _rule("seed:user", r"(seed:user\s+\S+\s+)(['\"]?)[^\s'\"]{6,}\2", r"\1\2" + MASK + r"\2"),  # [signals]
-    _rule("password", r"((?:\bmachine\s+\S+(?:\s+(?:login|account|port)\s+\S+)*\s+|^\s*)password\s+)[^\s'\"`]{8,}",
+    _rule("password", r"((?:\bmachine\s+\S+|^\s*default)(?:\s+(?:login|account|port)\s+\S+)*\s+password\s+|^\s*password\s+)[^\s'\"`]{8,}",
           r"\1" + MASK, re.I | re.M),  # .netrc
     # A credential in a query string, any value [csp, superintelligence, kaleidly-v2,
     # campaigns, check-secrets].
@@ -293,36 +296,52 @@ CONTEXT_RULES = [
     _rule('"auth', r"(\"_?auth\"\s*:\s*\")[A-Za-z0-9+/=]{8,}(\")", r"\1" + MASK + r"\2"),  # docker config
     _rule('"kty"', r"(\"kty\"[^\n]{0,400}?\"[dk]\"\s*:\s*\")[A-Za-z0-9_-]{20,}|(\"[dk]\"\s*:\s*\")[A-Za-z0-9_-]{20,}(?=\"[^\n]{0,400}?\"kty\")",
           lambda m: (m.group(1) or m.group(2)) + MASK),  # a private JWK
-    _rule("cookie", r"(\b(?:set-)?cookie:\s*(?:[\w.-]+=[\"']?[^\s;,'\"`]*[\"']?;\s*)*[\w.-]+=[\"']?)(?=[^\s;,'\"`]*\d)[^\s;,'\"`]{16,}",
+    _rule("cookie", r"(\b(?:set-)?cookie:\s*(?:[\w.-]+=[\"']?[^\s;,'\"`]*[\"']?;\s*)*[\w.-]+=[\"']?)[^\s;'\"`]{16,}",
           r"\1" + MASK, re.I),
-    # NAME=value with an env-style name: any value but a reference [gmeet, linkedin, yap,
-    # mate, kaleidly, csp, campaigns, hiring, truth-or-dare, sayso, everyreply, a trial repo].
+    # Any value, from 1 character, after a name ending in one of these [a trial repo] (matched
+    # from the word itself: what comes before it in the name changes nothing); from 4
+    # after one of campaigns' named variables, YOUTUBE_CLIENT_ID among them [campaigns].
+    _rule(("pass", "pwd", "secret", "key", "token"),
+          r"((?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key)[\"']?\s*[:=]\s*)"
+          r"([\"'])(?!\[REDACTED\]\2)[^\r\n]*?\2", r"\1\2" + MASK + r"\2", re.I),
+    _rule(("pass", "pwd", "secret", "key", "token"),
+          r"((?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key)\s*(?:=>|[:=](?!>))\s*)"
+          r"(?![\"'\s]|\[REDACTED\])[^\s,;`]+", r"\1" + MASK, re.I),
+    _rule(("SUPABASE_", "RAPIDAPI_", "YOUTUBE_", "TOKEN_ENCRYPTION_KEY", "CRON_SECRET", "PLAYS_API_KEY", "TIKTOK_"),
+          r"(\b(?:SUPABASE_SECRET_KEY|SUPABASE_SERVICE_ROLE_KEY|SUPABASE_JWT_SECRET|NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY"
+          r"|NEXT_PUBLIC_SUPABASE_ANON_KEY|RAPIDAPI_KEY|RAPIDAPI_FALLBACK_KEY|YOUTUBE_API_KEY|TOKEN_ENCRYPTION_KEY|CRON_SECRET"
+          r"|PLAYS_API_KEY|YOUTUBE_CLIENT_ID|YOUTUBE_CLIENT_SECRET|TIKTOK_CLIENT_KEY|TIKTOK_CLIENT_SECRET)\s*[=:]\s*([\"']?))"
+          r"(?!\[REDACTED\])[^\s\"',`]{4,}", r"\1" + MASK),
+    # NAME=value with an env-style name [gmeet, linkedin, yap, mate, kaleidly, csp, campaigns,
+    # hiring, truth-or-dare, sayso, everyreply, a trial repo].
     _rule(("KEY", "SECRET", "TOKEN", "PASS", "PWD", "CREDENTIAL", "AUTHORIZATION", "DSN", "_URL", "CONNECTION_STRING",
            "WEBHOOK", "SERVICE_ROLE"),
-          r"(?<![\w.-])((?:export\s+)?" + ENV_NAME + _PAIR_TAIL % 1, lambda m: _pair(m, False)),
+          r"(?<![\w.-])((?:export\s+)?" + ENV_NAME + _PAIR_TAIL % 1, _pair),
     # The same in any case, as code and prose write it [db-access, peptide, reddit,
     # kaleidly-v2, check-secrets, four trial repos].
     _rule(("pass", "pwd", "token", "secret", "key", "credential", "authorization", "dsn", "role", "_url", "-url", "string"),
           r"(?<![\w.-])([\w.-]{0,60}?(?:pass(?:word|wd|phrase)?|pwd|token|secret|key|credentials?|authorization|dsn|service[_-]?role"
           r"|(?:database|db|direct|webhook)[_-]?url|connection[_-]?string)[\w.-]{0,30}"
-          + _PAIR_TAIL % 6, lambda m: _pair(m, True), re.I),
+          + _PAIR_TAIL % PAIR_FLOOR, lambda m: _pair(m, True), re.I),
+    # The same, with a TypeScript type, a `]` or ??= ||= &&= before a value of 20+ [check-secrets].
+    _rule(("pass", "pwd", "token", "secret", "key", "credential", "authorization"),
+          r"((?:pass(?:word|wd|phrase)?|pwd|token|secret|key|credentials?|authorization)[\w.-]{0,30}"
+          r"['\"`]?(?:\]\s*:|(?::[^=\n]{0,160})?\s*(?:\|\||&&|\?\?)?=(?![=>]))\s*['\"`]?)(?!\[REDACTED)([^\s'\"`,;)}\]]{20,})", _pair, re.I),
     # A long hex run: 32 is the database access standard's floor for a generated password.
     # It takes 40-character git SHAs too, the right way round.
     _rule((), r"\b[0-9a-f]{32,}\b", flags=re.I),
-    # A 32+ character hex or base64 run within a few words of key/token/secret/password
-    # [peptide]. Kebab-case ids stay, and UUIDs with them.
+    # A 32+ character hex or base64 run within a few words of key/token/secret/password [peptide].
     _rule(("key", "token", "secret", "password"),
           r"(\b(?:key|token|secret|password)s?\b[^\n]{0,40}?)(?<![A-Za-z0-9+/_.-])"
-          r"(?![a-z0-9]+(?:-[a-z0-9]+){2,}(?![A-Za-z0-9+_]))"
           r"(?:[A-Fa-f0-9]{32,}|(?=[A-Za-z0-9+_-]*\d)(?=[A-Za-z0-9+_-]*[A-Za-z])[A-Za-z0-9+_-]{32,}={0,2})(?![A-Za-z0-9+/_.-])",
           r"\1" + MASK, re.I),
     # An international phone number [hiring].
     _rule("+", r"(?<![\w+@/=.-])\+[1-9][\d .()-]{6,22}\d(?![\w.@/-]*\w)", "[phone-redacted]"),
-    # Every email address, and a cut-off one ("wrote to somebody@") [reddit, gmeet, linkedin],
-    # one that ends as prose does: not HEAD@{1}, react@^19 or a grep's next@|. The * takes
-    # the ***@domain an older version left. Bounded runs, so a long dashed run costs linear time.
+    # Every email address, and a cut-off one ("wrote to somebody@", HEAD@{1}) [reddit, gmeet,
+    # linkedin]. The * takes the ***@domain an older version left. Bounded runs, so a long
+    # dashed run costs linear time.
     _rule("@", r"[A-Za-z0-9._%+*-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}\b", EMAIL_MASK),
-    _rule("@", r"\b[A-Za-z0-9._%+-]{4,64}@(?=[\s…)\]>,.;:]|$)", EMAIL_MASK + "@"),
+    _rule("@", r"\b[A-Za-z0-9._%+-]{4,64}@(?![A-Za-z0-9\[])", EMAIL_MASK + "@"),
 ]
 RULES = SHAPE_RULES + CONTEXT_RULES
 
@@ -334,23 +353,17 @@ DIGITS_RE = re.compile(r"(?<!\w)(?<!\d\.)\d{6,12}(?!\w)(?!\.\d)")
 
 # Code that reads like a database statement is omitted: a query and its output carry
 # row data and table internals [reddit]. A fenced block that holds one goes whole;
-# outside a fence, the line goes. Inside a line it has to read as a statement, not
-# only hold its words: "select id, email from users" and "create table t (" go, while
-# "select the best option from these", "create index.html" and "my last commit; then" stay.
+# outside a fence, the line goes. These are reddit's own tests, so prose that holds the
+# words goes too: "select the best option from these", "insert into the list".
 SQL_WORDS = ("select", "insert", "delete", "update", "create", "alter", "drop", "truncate", "begin", "commit", "rollback",
              "with", "grant", "revoke", "vacuum", "analyze", "explain", "sql")
 SQL_START_RE = re.compile(r"^\s*(?:[>$#*-]\s*)*(?:SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|BEGIN|COMMIT|ROLLBACK|WITH"
                           r"|TRUNCATE|GRANT|REVOKE|VACUUM|ANALYZE|EXPLAIN)\b")
-_COLUMN = r"[\w.\"`]+(?:\([^()\n]*\))?(?:\s+as\s+\w+)?"
-_NAME = r"[\"`\w.]+"
 SQL_STATEMENT_RE = re.compile(
-    rf"\bselect\s+(?:distinct\s+)?(?:\*|{_COLUMN}(?:\s*,\s*{_COLUMN})*)\s+from\s+{_NAME}"
-    rf"|\binsert\s+into\s+{_NAME}\s*(?:\(|values\b|select\b)|\bdelete\s+from\s+{_NAME}\s*(?:where\b|using\b|returning\b|;|$)"
-    rf"|\bupdate\s+{_NAME}\s+set\s+{_NAME}\s*="
-    r"|\b(?:create|alter|drop)\s+(?:or\s+replace\s+)?(?:unique\s+)?(?:table|index|view|schema|database|policy|function|trigger"
-    rf"|extension|role|type|sequence|materialized\s+view)\s+(?:if\s+(?:not\s+)?exists\s+)?{_NAME}"
-    r"\s*(?:\(|;|$|as\b|on\b|to\b|from\b|set\b|add\b|rename\b|owner\b|cascade\b|enable\b)"
-    rf"|\btruncate\s+(?:table\s+)?{_NAME}\s*(?:;|$|cascade\b|restart\b)|(?:^|(?<=[;'\"`]))\s*(?:begin|commit|rollback)\s*;"
+    r"\bselect\b[\s\S]{0,400}?\bfrom\s+[\"`\w.]+|\binsert\s+into\b|\bdelete\s+from\b|\bupdate\s+[\"`\w.]+\s+set\b"
+    r"|\b(?:create|alter|drop)\s+(?:or\s+replace\s+)?(?:unique\s+)?(?:table|index|view|schema|database|policy|function"
+    r"|trigger|extension|role|type|sequence|materialized)\b|\btruncate\s+(?:table\b|[\"`\w.]+\s*(?:;|$|cascade\b|restart\b))"
+    r"|\b(?:begin|commit|rollback)\s*;"
     r"|^\s*with\s+\w+\s+as\s*\(", re.I | re.M)
 SQL_HINT_RE = re.compile(SQL_START_RE.pattern.replace("^", "(?m:^)", 1) + r"|(?m:^)\s*(?:`{3,}|~{3,})\s*(?i:sql|psql|pgsql|postgresql|plpgsql)\b")
 FENCE_RE = re.compile(r"\s*(`{3,}|~{3,})\s*([\w+-]*)")
@@ -379,15 +392,13 @@ def omit_sql(text):
 
 # This checkout's own secrets: every value in the repo's .env files (an example file's
 # excepted) and every password in ~/.pgpass, blanked wherever it appears whatever its
-# shape [signals, a trial repo], and the rest of a line that starts with an env-style name
-# those files set [a trial repo]. In memory only, never in the cache or a log. A value too
-# short or too common to be a secret stays, or the log would be full of false blanks.
+# shape [signals, a trial repo], and the rest of a line that starts with any name those
+# files set, PORT too [a trial repo]. In memory only, never in the cache or a log. Only a
+# value under 6 characters stays, as in the old loggers that did this: a word, a number
+# or a URL goes like any other.
 LOCAL = {"root": None, "values": (), "names": None, "home": None}
+LOCAL_FLOOR = 6
 ENV_FILE_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*(.*?)\s*$")
-COMMON_VALUES = {"true", "false", "yes", "no", "null", "none", "undefined", "localhost", "development", "production",
-                 "staging", "preview", "test"}
-# Numbers, dates and ports; a URL without credentials; lowercase words (an app name, a mode); a path.
-NOT_SECRET_RE = re.compile(r"[\d\s.:/+-]+|(?i:[a-z][a-z0-9+.-]*://[^@\s]*)|[a-z]+(?:[-_.][a-z]+)*|[~./].*")
 
 def _env_value(raw):
     if len(raw) > 1 and raw[0] in "'\"" and raw.endswith(raw[0]):
@@ -429,13 +440,12 @@ def use_local_secrets(root):
                     values.add(":".join(fields[4:]).replace("\\:", ":").replace("\\\\", "\\"))
     except OSError:
         pass
-    LOCAL["values"] = sorted((v for v in values if len(v) >= 8 and v.lower() not in COMMON_VALUES
-                              and not NOT_SECRET_RE.fullmatch(v)), key=len, reverse=True)
-    names = sorted((n for n in names if "_" in n), key=len, reverse=True)  # NODE_ENV, not CI or PORT
+    LOCAL["values"] = sorted((v for v in values if len(v) >= LOCAL_FLOOR), key=len, reverse=True)
+    names = sorted(names, key=len, reverse=True)
     LOCAL["names"] = re.compile(r"(?m)^(\s*(?:export\s+)?(?:" + "|".join(map(re.escape, names))
                                 + r")\b\s*[=:]?\s*)(?!\[REDACTED)\S.*$") if names else None
-    home = os.path.expanduser("~")
-    LOCAL.update(root=root, home=home if len(home) > 1 else None)
+    # The home folder wherever it appears, inside a longer name too, as the old rule had it.
+    LOCAL.update(root=root, home=os.path.expanduser("~").rstrip("/\\") or None)
 
 def redact(text):
     if not text:
@@ -443,7 +453,7 @@ def redact(text):
     for v in LOCAL["values"]:
         if v in text:
             text = text.replace(v, MASK)
-    if LOCAL["home"] and LOCAL["home"] in text:
+    if LOCAL["home"]:
         text = text.replace(LOCAL["home"], "~")  # [reddit, twitter]
     if LOCAL["names"]:
         text = LOCAL["names"].sub(r"\1" + MASK, text)
@@ -1087,6 +1097,11 @@ def build_log(exchanges, session_id, project_root, test_runs, test_files_written
 # finds them. HEAD_ROOM is kept for a part's frontmatter, that list included.
 LOG_BUDGET = 4 * 1024 * 1024
 HEAD_ROOM = 64 * 1024
+# How alike (difflib's ratio) a closed part's entry and an entry at the same time must be to be
+# taken as one: a redaction change moves a few spans, while two different entries share little.
+# Without autojunk: on a text over 200 characters it drops every common character, and a reply
+# that differs by one blanked token scored under half.
+ALIKE = 0.5
 NAME_TIME = "%Y-%m-%d_%H-%M-%S"
 FRONT_FIELD_RE = re.compile(r"^(\w+): (.*)$", re.M)
 PART_ENTRY_RE = re.compile(r"\n\[CLAUDE_LOG_ENTRY type=(PROMPT|RESPONSE) num=\d+ session=[^\s\]]+((?: \w+=[^\s\]]+)*)\]\n"
@@ -1235,7 +1250,8 @@ def write_session(transcript_path, project_root, session_id=None, force=False, g
     # What the closed parts hold is never written again; the rest fills the parts after them.
     # An entry is matched by its text and time, then its text alone (Stop's reply can reach
     # the transcript at a later time). A part closed under older redaction holds its entries
-    # as that left them, so what is left is matched redacted today's way, then by time alone.
+    # as that left them, so what is left is matched redacted today's way, then by time with
+    # the closest text (see held_alike).
     left = [k for p in closed for k in part_keys(texts[p])]
     def held(rest, entry_key, closed_key):
         pool = {}
@@ -1254,8 +1270,28 @@ def write_session(transcript_path, project_root, session_id=None, force=False, g
         rest = held(rest, lambda e: e[0], lambda c: c[0])
     if rest and left:  # by time too: different lines can redact the same ([code omitted])
         rest = held(rest, lambda e: (*e[0], e[1] or ""), lambda c: (*c[0][:3], redact(c[0][3]), c[1]))
+    def alike(e, c):
+        """difflib's ratio, but ALIKE for a text today's rules blank whole: [code omitted] reads like
+        nothing (a SQL line an older version cut before it read as SQL), so it is taken by its time,
+        after any closer text."""
+        return ALIKE if e[0][3] in (SQL_OMITTED, MASK) else difflib.SequenceMatcher(None, e[0][3], redact(c[0][3]), autojunk=False).ratio()
+    def held_alike(rest):
+        """By kind and time, each closed entry to the most alike text at its time (a tool line an
+        older version cut before it wrote the home folder as ~), and to none less than ALIKE alike:
+        a new entry that shares a closed one's time is written, not dropped in its place."""
+        pool = {}
+        for i, c in enumerate(left):
+            pool.setdefault((*c[0][:3], c[1]), []).append(i)
+        pairs = sorted((-alike(e, left[i]), j, i) for j, e in enumerate(rest) for i in pool.get((*e[0][:3], e[1] or ""), ()))
+        used, gone = set(), set()
+        for score, j, i in pairs:
+            if -score >= ALIKE and i not in used and j not in gone:
+                used.add(i)
+                gone.add(j)
+        left[:] = [c for i, c in enumerate(left) if i not in used]
+        return [e for j, e in enumerate(rest) if j not in gone]
     if rest and left:
-        rest = held(rest, lambda e: (*e[0][:3], e[1] or ""), lambda c: (*c[0][:3], c[1]))
+        rest = held_alike(rest)
     chunks, size = [[]], 0
     for key, ts, lines in rest:
         n = entries_bytes(lines)
