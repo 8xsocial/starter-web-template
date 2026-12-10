@@ -1,0 +1,35 @@
+{
+	"version": 1,
+	"hooks": {
+		"sessionStart": [
+			{
+				"command": "{ git config --local core.hooksPath >/dev/null 2>&1 || git config --local core.hooksPath .githooks; } 2>/dev/null; true"
+			}
+		],
+		"beforeSubmitPrompt": [
+			{
+				"command": "python3 \"$(git rev-parse --show-toplevel)/.claude/log-session.py\" --cursor || true"
+			}
+		],
+		"afterAgentResponse": [
+			{
+				"command": "python3 \"$(git rev-parse --show-toplevel)/.claude/log-session.py\" --cursor || true"
+			}
+		],
+		"subagentStop": [
+			{
+				"command": "python3 \"$(git rev-parse --show-toplevel)/.claude/log-session.py\" --cursor || true"
+			}
+		],
+		"postToolUse": [
+			{
+				"command": "python3 \"$(git rev-parse --show-toplevel)/.claude/log-session.py\" --cursor || true"
+			}
+		],
+		"postToolUseFailure": [
+			{
+				"command": "python3 \"$(git rev-parse --show-toplevel)/.claude/log-session.py\" --cursor || true"
+			}
+		]
+	}
+}

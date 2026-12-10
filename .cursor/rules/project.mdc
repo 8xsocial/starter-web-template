@@ -37,11 +37,11 @@ instead of routing around the Compiler.
 ## Session logs
 
 `.claude-logs/` is tracked, not gitignored — the transcript for the session
-that produced a change belongs on the branch that ships it. Cursor doesn't
-write one automatically, so there's usually nothing to stage from a Cursor
-session. If you do save a transcript or working log, put it there with the
-same `YYYY-MM-DD_HH-MM-SS_<id>.md` naming and stage it immediately before
-`git push`, separately from the code commit.
+that produced a change belongs on the branch that ships it. `.cursor/hooks.json`
+logs each Cursor session there through the shared `.claude/log-session.py`,
+beside Claude Code's and Codex's. Stage them immediately before `git push`,
+separately from the code commit: `.githooks/pre-push` refuses the push while
+`.claude-logs/` has uncommitted files.
 
 ## Workflows
 
