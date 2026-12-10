@@ -49,12 +49,12 @@ ones:
   * REDACTION. The old pattern list has no entry for a bare high-entropy
     string, so it would not have caught this repo's own database passwords: the
     standard generates 32 bytes of hex and hands them over once. A log is
-    committed and pushed, so the bar here is the bar in
-    src/server/db-access/redact.ts, whose patterns this mirrors.
+    committed and pushed, so the bar here is src/server/db-access/redact.ts plus
+    every rule any 8x session logger had, and the checkout's own secret values
+    (see redact).
 """
 
-import sys, os, re, json, glob, subprocess, uuid
-from collections import Counter
+import sys, os, re, json, glob, hashlib, subprocess, uuid
 from datetime import datetime, timedelta, timezone
 
 LONG_WORDS = 100  # a prompt longer than this counts as "long content"
@@ -141,102 +141,321 @@ def author_for(cwd):
 
 # ----------------------------- sanitize -----------------------------
 
-# Emails at these domains stay; every other address is masked to ***@domain.
-SAFE_EMAIL_DOMAINS = {"8x.social", "example.com", "github.com", "anthropic.com"}
-
-MASK = "[REDACTED]"
-
-# Credential formats that must never land in a committed log, even pasted in a
-# prompt or quoted back in a reply.
+# Logs are committed and pushed, so redact() blanks everything any 8x session logger
+# ever blanked: the union of every old logger's rules (both orgs, 2026-12-10), the
+# stricter one where two overlap, plus src/server/db-access/redact.ts. A garbled
+# line is a nuisance, a committed credential is an incident. Where an old rule
+# would also blank ordinary prose, the merged one keeps a guard, said where it is.
 #
-# The last four are the ones the old copy of this script is missing, and they
-# are the ones that matter most in this repo: LONG_HEX is the shape of every
-# credential the database access standard issues, and PGPASS_LINE is the shape of
-# the handover this product's own UI puts on screen.
-SECRET_PATTERNS = [
-    re.compile(r"hooks\.slack\.com/services/[A-Za-z0-9/]{8,}"),
-    re.compile(r"\b[srp]k_(?:live|test)_[A-Za-z0-9]{8,}"),
-    re.compile(r"\bwhsec_[A-Za-z0-9]{8,}"),
-    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{8,}"),
-    re.compile(r"\bsk-(?:proj|admin|svcacct)-[A-Za-z0-9_-]{8,}"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{8,}"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"),
-    re.compile(r"\bya29\.[0-9A-Za-z_-]{20,}"),
-    re.compile(r"\bAKIA[A-Z0-9]{16}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}"),
-    re.compile(r"\bpostgres(?:ql)?://\S+"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9_.~+/=-]{20,}"),
-    # Supabase: personal access token, and the current-generation API keys.
-    re.compile(r"\bsbp_[A-Za-z0-9]{20,}"),
-    re.compile(r"\bsb_(?:secret|publishable)_[A-Za-z0-9_-]{10,}"),
-    # Vercel.
-    re.compile(r"\bvercel_[A-Za-z0-9_]{20,}"),
-    # A Postgres password verifier (pg_authid.rolpassword): SCRAM from its prefix
-    # to the end of the base64, `$` and `:` run, and the md5 form.
-    re.compile(r"SCRAM-SHA-256\$\d+:[A-Za-z0-9+/=$:]*"),
-    re.compile(r"\bmd5[0-9a-f]{32}\b"),
-    # Discord bot token (account id, timestamp and HMAC), Resend key, Sentry auth
-    # token. Opaque, so a bare one in prose is not reachable by any key-aware rule.
-    re.compile(r"(?<![A-Za-z0-9_-])[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}(?![A-Za-z0-9_-])"),
-    re.compile(r"\bre_[A-Za-z0-9]{8,}_[A-Za-z0-9]{20,}"),
-    re.compile(r"\bsntry[su]_[A-Za-z0-9+/=_-]{32,}"),
+# Each rule is (trigger, pattern, replacement) and runs only on a text holding its
+# trigger (a lowercase trigger is matched case-insensitively, a tuple means any of
+# them). Most texts are one short tool line, so most rules never run on most texts,
+# which keeps a hook on a 25 MB session as fast as before.
+MASK = "[REDACTED]"
+EMAIL_MASK = "[email-redacted]"
+SQL_OMITTED = "[code omitted]"
+
+def _rule(trigger, pattern, repl=MASK, flags=0):
+    return ((trigger,) if isinstance(trigger, str) else trigger, re.compile(pattern, flags), repl)
+
+# Credentials by shape, masked whole. Sources in brackets.
+SHAPE_RULES = [
+    # A PEM private key, through its END line, or to the end of the text when it was
+    # cut off [reddit, twitter, kaleidly-v2, yap, peptide, mate, csp, check-secrets].
+    _rule("PRIVATE KEY", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?!-----BEGIN )[\s\S])*?"
+                         r"(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)"),
+    _rule("hooks.slack.com", r"hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/_-]+"),
+    _rule("join.slack.com", r"https://join\.slack\.com/\S*shared_invite/\S+", flags=re.I),
+    # Secret-sharing links [kaleidly-v2].
+    _rule(("onetimesecret", "1password", "privatebin", "pwpush"),
+          r"(https?://[\w.-]*(?:onetimesecret\.com/(?:secret|private)/|share\.1password\.com/s#|privatebin\.\w+/\?|pwpush\.com/p/))"
+          r"[^\s)\[\]>\"'`]+", r"\1" + MASK),
+    _rule("xox", r"\bxox[abeoprs][-_][A-Za-z0-9_-]{8,}"),
+    _rule("xapp-", r"\bxapp-[A-Za-z0-9-]{10,}"),
+    # Stripe and RevenueCat secret keys, with or without live_/test_ [peptide, xplays, campaigns].
+    _rule("k_", r"\b[srp]k_(?:live|test)_[A-Za-z0-9_-]{8,}|\b[srp]k_[A-Za-z0-9]{16,}"),
+    # Every sk- key: OpenAI legacy, proj-, admin- and svcacct-, Anthropic, OpenRouter [a trial repo; another
+    # for a bare sk-or]. A key has a digit or a capital, and a \b before it: the old rules
+    # without them would also blank "desk-booking-calendar-view.tsx".
+    _rule("sk-", r"\bsk-or[^\s\"`]*|\bsk-(?=[\w-]*[0-9A-Z])[A-Za-z0-9_-]{8,}"),
+    _rule(("pk-", "rk-"), r"\b[pr]k-[A-Za-z0-9]{16,}"),
+    _rule("whsec_", r"\bwhsec_[A-Za-z0-9+/=_-]{8,}"),
+    _rule(("gh", "github_pat_"), r"\bgh[pousr]_[A-Za-z0-9]{16,}|\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    _rule("AIza", r"\bAIza[0-9A-Za-z_-]{8,}"),
+    _rule("ya29.", r"\bya29\.[0-9A-Za-z._-]{20,}"),
+    _rule("1//0", r"\b1//0[A-Za-z0-9_-]{30,}"),
+    _rule("GOCSPX-", r"\bGOCSPX-[A-Za-z0-9_-]{10,}"),
+    _rule(("AKIA", "ASIA", "AGPA", "AIDA", "AROA", "AIPA", "ANPA", "ANVA"),
+          r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{12,}"),
+    _rule("eyJ", r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),  # a JWT
+    _rule("ey", r"\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),  # [steadi]
+    _rule("postgres", r"\bpostgres(?:ql)?://\S+"),
+    _rule("://", r"\b(?:mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)://[^\s\"'`]+"),  # [hiring]
+    _rule("Bearer", r"\bBearer\s+[A-Za-z0-9_.~+/=-]{16,}"),
+    _rule("sb", r"\bsb(?:p|_secret|_publishable)[_-][A-Za-z0-9_-]{8,}"),
+    _rule("vercel_", r"\bvercel_[A-Za-z0-9_]{20,}"),
+    _rule("api.vercel.com", r"api\.vercel\.com/v1/integrations/deploy/[A-Za-z0-9_]+/[A-Za-z0-9_-]+"),
+    # A Postgres password verifier (pg_authid.rolpassword): SCRAM, and the md5 form.
+    _rule("SCRAM", r"SCRAM-SHA-256\$\d+:[A-Za-z0-9+/=$:]*"),
+    _rule("md5", r"\bmd5[0-9a-f]{32}\b"),
+    _rule("re_", r"\bre_(?=[\w-]*[0-9A-Z])[A-Za-z0-9_-]{8,}"),  # Resend [kaleidly], but not re_render_helpers.ts
+    _rule("sntry", r"\bsntry[su]_[A-Za-z0-9+/=_.-]{12,}"),
+    _rule("ph", r"\bph[acrsx]_[A-Za-z0-9]{20,}"),  # PostHog
+    _rule(("appl_", "goog_", "amzn_", "strp_"), r"\b(?:appl|goog|amzn|strp)_[A-Za-z0-9]{16,}"),  # RevenueCat
+    _rule("8xs_", r"\b8xs_[A-Za-z0-9_-]{8,}"),  # 8xSend
+    _rule("tr_", r"\btr_(?:dev|prod|preview)_[A-Za-z0-9_-]{8,}"),  # Trigger.dev
+    _rule("pulse_", r"\bpulse_[A-Za-z0-9]{16,}"),
+    _rule("npm_", r"\bnpm_[A-Za-z0-9]{36}\b"),
+    _rule("expo", r"\bexpo_[A-Za-z0-9]{30,}|(?<=expo\.dev/artifacts/eas/)[A-Za-z0-9_-]{20,}"),
+    _rule("pa-", r"\bpa-[A-Za-z0-9_-]{20,}"),  # Voyage
+    _rule("xai-", r"\bxai-[A-Za-z0-9_-]{12,}"),
+    _rule("EAA", r"\bEAA[A-Za-z0-9]{40,}"),  # Meta
+    _rule("SG.", r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"),  # SendGrid
+    _rule("jsn", r"\b[0-9a-z]{20,64}jsn[0-9a-f]{8,}\b"),  # RapidAPI
+    _rule("fm", r"\bfm[12]_[A-Za-z0-9+/=_-]{20,}"),  # Fly
+    _rule("dcap_", r"dcap_[A-Za-z0-9_-]{43,}"),  # an Orca dispatch capability [sales]
+    _rule("ops_", r"\bops_[0-9a-f]{32,}"),  # [campaigns]
+    # 8x's own MCP and support tokens [gmeet, linkedin, sales, check-secrets].
+    _rule(("8x", "cfm_"), r"\b8xmcp_[A-Za-z0-9_-]{10,}|\b(?:cfm|8xbrand)_[A-Za-z0-9_-]{20,}|\b8x[tu]_[A-Za-z0-9_-]{43}"
+                          r"|\b8xads_mc[parcs]_[A-Za-z0-9_-]{43}"),
+    # Discord bot token (account id, timestamp and HMAC): no prefix, so no trigger.
+    _rule((), r"(?<![A-Za-z0-9_-])[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}(?![A-Za-z0-9_-])"),
 ]
 
-# A password literal in SQL, mirroring SQL_PASSWORD in
-# src/server/db-access/redact.ts. Non-greedy so a batch containing two of them
-# redacts both rather than everything between the first and the last.
-SQL_PASSWORD_RE = re.compile(r"(\bpassword\s+)(['\"])[^'\"]*\2", re.I)
+# A value that is a reference or a placeholder, not a secret: `$VAR`, `${X}`,
+# process.env.X, another CONSTANT_NAME (or the next NAME= after an empty one), <your-key>,
+# an earlier mask, punctuation (`**NAME:**`) [yap ASSIGN_KEEP, check-secrets].
+REFERENCE_RE = re.compile(r"(?:[\[$<{%|\\]|process\.env|os\.environ|getenv|import\.meta|Deno\.env|[\w.]*\(|[A-Z][A-Z0-9]*_[A-Z0-9_]*=?$"
+                          r"|[^A-Za-z0-9]*$|(?i:your[_-]|paste[_-]|changeme|placeholder|example|xxx))")
+# A word, words joined by hyphens ("read-only"), or a number or a range of them ("120-134").
+PLAIN_WORD_RE = re.compile(r"[A-Za-z][a-z]*(?:-[a-z]+)*|\d+(?:[-:,./]\d+)*")
+PASSWORD_NAME_RE = re.compile(r"passw(?:or)?d|pwd|passphrase|bypass[_-]?code", re.I)  # a bypass code is digits [yap]
+V61_NAME_RE = re.compile(r"pass(?:word|wd)?|pwd|token|secret|api[_-]?key|credential", re.I)
 
-# A password inside a connection string, mirroring URL_PASSWORD there. The
-# postgres:// pattern above already eats whole postgres URLs; this catches the
-# other schemes.
-URL_PASSWORD_RE = re.compile(r"(://[^\s:/@]+:)[^\s@]+(@)")
+def _pair(m, plain_ok):
+    """A credential-named key's value, masked unless it is a reference; after a key
+    that is not a password's, a number stays, and a plain word too when plain_ok, so
+    "token: handling" and "max_tokens: 150000" read as written. Always masked when it
+    has 8+ characters and a digit, a capital inside it or 20+ characters, after a key
+    the logger before this one knew (pass, token, secret, api_key, credential)."""
+    value = m.group(2).rstrip("\\")  # the escape before a JSON-in-JSON closing quote
+    before = len(value) >= 8 and V61_NAME_RE.search(m.group(1)) and (
+        any(c.isdigit() for c in value) or any(c.isupper() for c in value[1:]) or len(value) >= 20)
+    keep = not before and (REFERENCE_RE.match(value) or (
+        not PASSWORD_NAME_RE.search(m.group(1)) and PLAIN_WORD_RE.fullmatch(value) and (plain_ok or value[0].isdigit())))
+    return m.group(0) if keep else m.group(1) + MASK
 
-# A .pgpass line: host:port:database:user:password. This is exactly the string
-# the credential handover screen tells an operator to send, so it is the single
-# most likely secret to appear in a MOAD session.
-PGPASS_RE = re.compile(r"\b[\w.-]{1,253}\.(?:com|net|org|io|co):\d{2,5}:[\w-]+:[\w.-]+:\S+")
+# A credential-named key and its value, however the pair is written: KEY=value,
+# "KEY": "value", key: value, key => value, inside JSON held in a JSON string (a
+# backslash before every quote; a backslash before anything else is the value's: `\n`,
+# a grep's `\|`). Bounded name runs, so a long run costs linear time.
+_PAIR_TAIL = r"(?:\\*['\"`]){0,8}\s*(?:=>|[:=])\s*(?:\\*['\"`]){0,8})(?![\\'\"`]*\[(?:REDACTED|redacted)\])([^\s'\"`,;)}\]]{%s,})"
+ENV_NAME = (r"[A-Z0-9_]{0,60}(?:KEY|SECRET|TOKEN|PASS|PWD|CREDENTIAL|AUTHORIZATION|DSN|DATABASE_URL|DB_URL|DIRECT_URL"
+            r"|CONNECTION_STRING|WEBHOOK|SERVICE_ROLE)[A-Z0-9_]{0,30}")
+CONTEXT_RULES = [
+    # A .pgpass line, host:port:database:user:password: what the credential handover
+    # screen tells an operator to send. The second is any host [check-secrets].
+    _rule(":", r"[\w.-]{1,253}\.(?:com|net|org|io|co):\d{2,5}:[\w-]+:[\w.-]+:\S+"),
+    _rule(":", r"((?<![\w.*-])[\w.*-]+:(?:\d{2,5}|\*):[\w.*-]+:[\w.*-]+:)(?:\\:|[^:\s]){8,}(?=\s|$)", r"\1" + MASK),
+    # A password literal in SQL. Non-greedy, so two in a batch are each masked.
+    _rule("password", r"(\bpassword\s+)(['\"])[^'\"]*\2", r"\1\2" + MASK + r"\2", re.I),
+    # scheme://user:password@host, the password to the last @ before the path [a trial repo].
+    _rule("://", r"(://[^\s:/@]*:)(?:[^\s/]+|[^\s@]+)(@)", r"\1" + MASK + r"\2"),
+    # scheme://<token>@host, a token as the user [check-secrets].
+    _rule("://", r"(://)(?=[^\s/:@]*\d)(?=[^\s/:@]*[A-Za-z])[^\s/:@]{16,}(@)", r"\1" + MASK + r"\2"),
+    # Authorization: Bot <x> and the other schemes, and the scheme alone [creatorlab,
+    # peptide, csp, check-secrets]. "basic setup" and "token TTLs" stay: the value must
+    # look like one (a digit or a capital inside it), and after Bot or Token run 16+.
+    _rule("authorization", r"(\bAuthorization['\"`]?\s*[:=]\s*['\"`]?(?:Bot|Token|Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}",
+          r"\1" + MASK, re.I),
+    _rule(("bearer", "basic"), r"(\b(?:bearer|basic)\s+)(?=[A-Za-z0-9._~+/=-]*(?:\d|[a-z][A-Z]))[A-Za-z0-9._~+/=-]{8,}",
+          r"\1" + MASK, re.I),
+    _rule(("bot", "token"), r"(\b(?:bot|token)\s+)(?=[A-Za-z0-9._~+/=-]*\d)(?=[A-Za-z0-9._~+/=-]*[A-Za-z])[A-Za-z0-9._~+/=-]{16,}",
+          r"\1" + MASK, re.I),
+    _rule("--pass", r"(?<![\w-])(--pass(?:word|wd)?[=\s]\s*['\"`]?)[^\s'\"`]{6,}", r"\1" + MASK),
+    # A password handed over in prose: "pass hunter2two", "the password is hunter24".
+    # A digit in it keeps "pass through" readable [gmeet, linkedin, reddit, mate]; so does
+    # what no password looks like, "tests pass (14/14)", and $PWD.
+    _rule(("pass", "pwd"), r"(?<!\$)\b(pass(?:word|phrase)?|pwd)(\s+)(?![(\[<{]|\d+/\d+)(?=\S*\d)\S{8,}", r"\1\2" + MASK, re.I),
+    _rule(("pass", "pwd"), r"\b(password|passwd|pwd)(\s*(?:is|=|:)\s*)(?![\[<{(])(?=[^\s,;]*\d)[^\s,;]{4,}", r"\1\2" + MASK, re.I),
+    _rule("seed:user", r"(seed:user\s+\S+\s+)(['\"]?)[^\s'\"]{6,}\2", r"\1\2" + MASK + r"\2"),  # [signals]
+    _rule("password", r"((?:\bmachine\s+\S+(?:\s+(?:login|account|port)\s+\S+)*\s+|^\s*)password\s+)[^\s'\"`]{8,}",
+          r"\1" + MASK, re.I | re.M),  # .netrc
+    # A credential in a query string, any value [csp, superintelligence, kaleidly-v2,
+    # campaigns, check-secrets].
+    _rule(("?", "&"), r"([?&][\w.-]{0,64}(?:key|token|secret|password|passwd|pwd|auth|credential|signature|sig|otp|magic|dev"
+                      r"|session|bearer|code)[\w.-]{0,64}=)[^&\s\"'`)\[\]#]+", r"\1" + MASK, re.I),
+    # A quoted value with a space in it, where the pairs below stop: "password": "two
+    # words" [mate, signals].
+    _rule(("secret", "token", "pass", "pwd", "key"),
+          r"((?:secret|token|passw(?:or)?d|pwd|passphrase|api[_-]?key|private[_-]?key|access[_-]?key)[\w-]*['\"]?\s*[:=]\s*)"
+          r"(['\"])(?!\[REDACTED)(?=[^'\"\n]*\s)[^'\"\n]{6,}?\2", r"\1\2" + MASK + r"\2", re.I),
+    _rule('"auth', r"(\"_?auth\"\s*:\s*\")[A-Za-z0-9+/=]{8,}(\")", r"\1" + MASK + r"\2"),  # docker config
+    _rule('"kty"', r"(\"kty\"[^\n]{0,400}?\"[dk]\"\s*:\s*\")[A-Za-z0-9_-]{20,}|(\"[dk]\"\s*:\s*\")[A-Za-z0-9_-]{20,}(?=\"[^\n]{0,400}?\"kty\")",
+          lambda m: (m.group(1) or m.group(2)) + MASK),  # a private JWK
+    _rule("cookie", r"(\b(?:set-)?cookie:\s*(?:[\w.-]+=[\"']?[^\s;,'\"`]*[\"']?;\s*)*[\w.-]+=[\"']?)(?=[^\s;,'\"`]*\d)[^\s;,'\"`]{16,}",
+          r"\1" + MASK, re.I),
+    # NAME=value with an env-style name: any value but a reference [gmeet, linkedin, yap,
+    # mate, kaleidly, csp, campaigns, hiring, truth-or-dare, sayso, everyreply, a trial repo].
+    _rule(("KEY", "SECRET", "TOKEN", "PASS", "PWD", "CREDENTIAL", "AUTHORIZATION", "DSN", "_URL", "CONNECTION_STRING",
+           "WEBHOOK", "SERVICE_ROLE"),
+          r"(?<![\w.-])((?:export\s+)?" + ENV_NAME + _PAIR_TAIL % 1, lambda m: _pair(m, False)),
+    # The same in any case, as code and prose write it [db-access, peptide, reddit,
+    # kaleidly-v2, check-secrets, four trial repos].
+    _rule(("pass", "pwd", "token", "secret", "key", "credential", "authorization", "dsn", "role", "_url", "-url", "string"),
+          r"(?<![\w.-])([\w.-]{0,60}?(?:pass(?:word|wd|phrase)?|pwd|token|secret|key|credentials?|authorization|dsn|service[_-]?role"
+          r"|(?:database|db|direct|webhook)[_-]?url|connection[_-]?string)[\w.-]{0,30}"
+          + _PAIR_TAIL % 6, lambda m: _pair(m, True), re.I),
+    # A long hex run: 32 is the database access standard's floor for a generated password.
+    # It takes 40-character git SHAs too, the right way round.
+    _rule((), r"\b[0-9a-f]{32,}\b", flags=re.I),
+    # A 32+ character hex or base64 run within a few words of key/token/secret/password
+    # [peptide]. Kebab-case ids stay, and UUIDs with them.
+    _rule(("key", "token", "secret", "password"),
+          r"(\b(?:key|token|secret|password)s?\b[^\n]{0,40}?)(?<![A-Za-z0-9+/_.-])"
+          r"(?![a-z0-9]+(?:-[a-z0-9]+){2,}(?![A-Za-z0-9+_]))"
+          r"(?:[A-Fa-f0-9]{32,}|(?=[A-Za-z0-9+_-]*\d)(?=[A-Za-z0-9+_-]*[A-Za-z])[A-Za-z0-9+_-]{32,}={0,2})(?![A-Za-z0-9+/_.-])",
+          r"\1" + MASK, re.I),
+    # An international phone number [hiring].
+    _rule("+", r"(?<![\w+@/=.-])\+[1-9][\d .()-]{6,22}\d(?![\w.@/-]*\w)", "[phone-redacted]"),
+    # Every email address, and a cut-off one ("wrote to somebody@") [reddit, gmeet, linkedin],
+    # one that ends as prose does: not HEAD@{1}, react@^19 or a grep's next@|. The * takes
+    # the ***@domain an older version left. Bounded runs, so a long dashed run costs linear time.
+    _rule("@", r"[A-Za-z0-9._%+*-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}\b", EMAIL_MASK),
+    _rule("@", r"\b[A-Za-z0-9._%+-]{4,64}@(?=[\s…)\]>,.;:]|$)", EMAIL_MASK + "@"),
+]
+RULES = SHAPE_RULES + CONTEXT_RULES
 
-# A long unbroken hex run, mirroring LONG_HEX. 32 is the standard's floor for a
-# generated password. This also redacts 40-char git SHAs, which is the right way
-# round: a log with [REDACTED] where a commit hash should be is a nuisance, a
-# leaked credential is an incident.
-LONG_HEX_RE = re.compile(r"\b[0-9a-f]{32,}\b", re.I)
+BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{1000,}={0,2}")  # an inlined file or keystore [check-secrets]
+# Two retired reviewer codes that leaked before any redaction, kept as sha256 [yap].
+LEAKED_SHA256 = {"3a4486242ca37acfa52a6cd6dd5b2ca5d322f6bc389612940184e87f2e968301",
+                 "9ca27f1344eae8375b6ae5492367acbb2ff134a281275bf92762df655fbfc153"}
+DIGITS_RE = re.compile(r"(?<!\w)(?<!\d\.)\d{6,12}(?!\w)(?!\.\d)")
 
-# A credential-named key followed by a value, however the pair is written:
-# KEY=value, "KEY": "value", key: value, key => value, inside an MCP env block, or
-# inside JSON held in a JSON string ({\"KEY\":\"value\"}, a backslash before every
-# quote). The key is any name containing password, passwd, pwd, pass, token,
-# secret, apikey or credential (so PGPASSWORD and DB_PASS count), up to eight
-# quote and backslash characters (three layers of escaping), `:`, `=` or `=>`, up
-# to eight more, then the value. Only starts at the beginning of a name and
-# bounds the name, so a long unbroken run costs linear time, not quadratic.
-#
-# The value is masked without an entropy check, because this file over-redacts on
-# purpose: a garbled sentence is a nuisance, a committed credential is an
-# incident. Two cheap checks keep ordinary prose readable ("the token: handling of
-# sessions"): at least 8 characters, and either a digit, a capital inside the word
-# (camelCase, base64) or 20+ characters. Mirrored in src/server/db-access/redact.ts.
-CREDENTIAL_PAIR_RE = re.compile(
-    r"(?<![\w.-])([\w.-]{0,60}?(?:pass(?:word|wd)?|pwd|token|secret|api[_-]?key|credential)[\w.-]{0,30}[\\'\"`]{0,8}\s*(?:=>|[:=])\s*[\\'\"`]{0,8})"
-    r"(?!\[(?:REDACTED|redacted)\])([^\s'\"`,;)}\]]{8,})",
-    re.I,
-)
+# Code that reads like a database statement is omitted: a query and its output carry
+# row data and table internals [reddit]. A fenced block that holds one goes whole;
+# outside a fence, the line goes. Inside a line it has to read as a statement, not
+# only hold its words: "select id, email from users" and "create table t (" go, while
+# "select the best option from these", "create index.html" and "my last commit; then" stay.
+SQL_WORDS = ("select", "insert", "delete", "update", "create", "alter", "drop", "truncate", "begin", "commit", "rollback",
+             "with", "grant", "revoke", "vacuum", "analyze", "explain", "sql")
+SQL_START_RE = re.compile(r"^\s*(?:[>$#*-]\s*)*(?:SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|BEGIN|COMMIT|ROLLBACK|WITH"
+                          r"|TRUNCATE|GRANT|REVOKE|VACUUM|ANALYZE|EXPLAIN)\b")
+_COLUMN = r"[\w.\"`]+(?:\([^()\n]*\))?(?:\s+as\s+\w+)?"
+_NAME = r"[\"`\w.]+"
+SQL_STATEMENT_RE = re.compile(
+    rf"\bselect\s+(?:distinct\s+)?(?:\*|{_COLUMN}(?:\s*,\s*{_COLUMN})*)\s+from\s+{_NAME}"
+    rf"|\binsert\s+into\s+{_NAME}\s*(?:\(|values\b|select\b)|\bdelete\s+from\s+{_NAME}\s*(?:where\b|using\b|returning\b|;|$)"
+    rf"|\bupdate\s+{_NAME}\s+set\s+{_NAME}\s*="
+    r"|\b(?:create|alter|drop)\s+(?:or\s+replace\s+)?(?:unique\s+)?(?:table|index|view|schema|database|policy|function|trigger"
+    rf"|extension|role|type|sequence|materialized\s+view)\s+(?:if\s+(?:not\s+)?exists\s+)?{_NAME}"
+    r"\s*(?:\(|;|$|as\b|on\b|to\b|from\b|set\b|add\b|rename\b|owner\b|cascade\b|enable\b)"
+    rf"|\btruncate\s+(?:table\s+)?{_NAME}\s*(?:;|$|cascade\b|restart\b)|(?:^|(?<=[;'\"`]))\s*(?:begin|commit|rollback)\s*;"
+    r"|^\s*with\s+\w+\s+as\s*\(", re.I | re.M)
+SQL_HINT_RE = re.compile(SQL_START_RE.pattern.replace("^", "(?m:^)", 1) + r"|(?m:^)\s*(?:`{3,}|~{3,})\s*(?i:sql|psql|pgsql|postgresql|plpgsql)\b")
+FENCE_RE = re.compile(r"\s*(`{3,}|~{3,})\s*([\w+-]*)")
+SQL_LANGS = {"sql", "psql", "pgsql", "postgresql", "plpgsql"}
 
-# `Authorization: Bot <x>` and the other schemes. Discord sends its bot token this
-# way, which the Bearer pattern above does not cover.
-AUTH_SCHEME_RE = re.compile(
-    r"(\bAuthorization['\"`]?\s*[:=]\s*['\"`]?(?:Bot|Token|Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}",
-    re.I,
-)
+def _sql(t):
+    return bool(SQL_START_RE.match(t) or SQL_STATEMENT_RE.search(t))
 
-# `--password <x>` and `--password=<x>` (also --passwd, --pass). Not `-p`, which is
-# a port or `mkdir -p` far more often than a password.
-PASSWORD_FLAG_RE = re.compile(r"(?<![\w-])(--pass(?:word|wd)?[=\s]\s*['\"`]?)[^\s'\"`]{6,}")
+def omit_sql(text):
+    if not (SQL_HINT_RE.search(text) or SQL_STATEMENT_RE.search(text)):
+        return text
+    out, lines, i = [], text.split("\n"), 0
+    while i < len(lines):
+        f = FENCE_RE.match(lines[i])
+        if f:
+            j = i + 1
+            while j < len(lines) and not lines[j].lstrip().startswith(f.group(1)):
+                j += 1
+            body = "\n".join(lines[i + 1:j])
+            out += [SQL_OMITTED] if f.group(2).lower() in SQL_LANGS or _sql(body) else lines[i:j + 1]
+            i = j + 1
+            continue
+        out.append(SQL_OMITTED if _sql(lines[i]) else lines[i])
+        i += 1
+    return "\n".join(l for k, l in enumerate(out) if not (l == SQL_OMITTED and k and out[k - 1] == SQL_OMITTED))
 
-EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+# This checkout's own secrets: every value in the repo's .env files (an example file's
+# excepted) and every password in ~/.pgpass, blanked wherever it appears whatever its
+# shape [signals, a trial repo], and the rest of a line that starts with an env-style name
+# those files set [a trial repo]. In memory only, never in the cache or a log. A value too
+# short or too common to be a secret stays, or the log would be full of false blanks.
+LOCAL = {"root": None, "values": (), "names": None, "home": None}
+ENV_FILE_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*(.*?)\s*$")
+COMMON_VALUES = {"true", "false", "yes", "no", "null", "none", "undefined", "localhost", "development", "production",
+                 "staging", "preview", "test"}
+# Numbers, dates and ports; a URL without credentials; lowercase words (an app name, a mode); a path.
+NOT_SECRET_RE = re.compile(r"[\d\s.:/+-]+|(?i:[a-z][a-z0-9+.-]*://[^@\s]*)|[a-z]+(?:[-_.][a-z]+)*|[~./].*")
+
+def _env_value(raw):
+    if len(raw) > 1 and raw[0] in "'\"" and raw.endswith(raw[0]):
+        return raw[1:-1]
+    return re.split(r"\s+#", raw, 1)[0]
+
+def env_files(root, depth=2):
+    """The .env files in root and in the folders up to depth below it (apps/web/.env.local)."""
+    try:
+        found = list(os.scandir(root))
+    except OSError:
+        return []
+    out = [e.path for e in found if e.name.startswith(".env") and e.is_file()]
+    for e in found if depth else ():
+        if e.is_dir(follow_symlinks=False) and not e.name.startswith(".") and e.name != "node_modules":
+            out += env_files(e.path, depth - 1)
+    return out
+
+def use_local_secrets(root):
+    if LOCAL["root"] == root:
+        return
+    names, values = set(), set()
+    for path in env_files(root):
+        example = re.search(r"\.(?:example|sample|template|dist)$", path)
+        try:
+            with open(path, errors="replace") as fh:
+                for line in fh:
+                    m = ENV_FILE_LINE_RE.match(line)
+                    if m:
+                        names.add(m.group(1))
+                        values.add("" if example else _env_value(m.group(2)))
+        except OSError:
+            continue
+    try:
+        with open(os.path.expanduser("~/.pgpass"), errors="replace") as fh:
+            for line in fh:
+                fields = re.split(r"(?<!\\):", line.strip())
+                if len(fields) >= 5 and not line.lstrip().startswith("#"):
+                    values.add(":".join(fields[4:]).replace("\\:", ":").replace("\\\\", "\\"))
+    except OSError:
+        pass
+    LOCAL["values"] = sorted((v for v in values if len(v) >= 8 and v.lower() not in COMMON_VALUES
+                              and not NOT_SECRET_RE.fullmatch(v)), key=len, reverse=True)
+    names = sorted((n for n in names if "_" in n), key=len, reverse=True)  # NODE_ENV, not CI or PORT
+    LOCAL["names"] = re.compile(r"(?m)^(\s*(?:export\s+)?(?:" + "|".join(map(re.escape, names))
+                                + r")\b\s*[=:]?\s*)(?!\[REDACTED)\S.*$") if names else None
+    home = os.path.expanduser("~")
+    LOCAL.update(root=root, home=home if len(home) > 1 else None)
+
+def redact(text):
+    if not text:
+        return text
+    for v in LOCAL["values"]:
+        if v in text:
+            text = text.replace(v, MASK)
+    if LOCAL["home"] and LOCAL["home"] in text:
+        text = text.replace(LOCAL["home"], "~")  # [reddit, twitter]
+    if LOCAL["names"]:
+        text = LOCAL["names"].sub(r"\1" + MASK, text)
+    if len(text) >= 1000:
+        text = BASE64_RE.sub(MASK, text)
+    low = text.lower()
+    for trigger, rx, repl in RULES:
+        if not trigger or any(t in (low if t.islower() else text) for t in trigger):
+            text = rx.sub(repl, text)
+    text = DIGITS_RE.sub(lambda m: MASK if hashlib.sha256(m.group(0).encode()).hexdigest() in LEAKED_SHA256 else m.group(0), text)
+    return omit_sql(text) if any(w in low for w in SQL_WORDS) else text
+
 REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 INTERRUPT_RE = re.compile(r"\[Request interrupted by user[^\]]*\]\s*")
 TYPED_COMMAND_RE = re.compile(r"\s*(?:<command-message>.*?</command-message>\s*)?<command-name>(.*?)</command-name>", re.S)
@@ -252,31 +471,6 @@ HARNESS_TAGS = ("<command-name>", "<command-message>", "<command-args>",
 TEST_RUN_RE = re.compile(r"\b(?:p?npm (?:run )?test|node\b[^|;&\n]*\s--test|playwright test|vitest|jest|pytest)(?![\w.-])")
 TEST_FILE_RE = re.compile(r"\.(?:test|spec)\.[^/]+$|(?:^|/)test_[^/]*\.py$|(?:^|/)(?:e2e|__tests__)/")
 
-def _looks_like_a_value(value):
-    """Whether the word after a credential-named key is worth masking: a digit, a
-    capital inside the word, or long. Keeps "token: handling" readable."""
-    return (any(c.isdigit() for c in value)
-            or any(c.isupper() for c in value[1:])
-            or len(value) >= 20)
-
-def _mask_pair(m):
-    return m.group(0) if not _looks_like_a_value(m.group(2)) else m.group(1) + MASK
-
-def redact(text):
-    for pat in SECRET_PATTERNS:
-        text = pat.sub(MASK, text)
-    text = PGPASS_RE.sub(MASK, text)
-    text = SQL_PASSWORD_RE.sub(r"\1\2" + MASK + r"\2", text)
-    text = URL_PASSWORD_RE.sub(r"\1" + MASK + r"\2", text)
-    text = AUTH_SCHEME_RE.sub(r"\1" + MASK, text)
-    text = PASSWORD_FLAG_RE.sub(r"\1" + MASK, text)
-    text = CREDENTIAL_PAIR_RE.sub(_mask_pair, text)
-    text = LONG_HEX_RE.sub(MASK, text)
-    def _mask(m):
-        if m.group(2).lower() in SAFE_EMAIL_DOMAINS:
-            return m.group(0)
-        return "***@" + m.group(2)
-    return EMAIL_RE.sub(_mask, text)
 
 def clean_prompt(text, typed=False):
     """Strip machine noise from a user entry; return None if nothing human remains."""
@@ -643,8 +837,8 @@ REPORT_TOOLS = ("SubagentHandback", "StructuredOutput")  # most subagents report
 def subagent_turns(path):
     """One subagent transcript as its exchanges: each task, then the subagent's text and tool calls.
 
-    The text is unredacted (it is cached), the tool lines redacted already. A report sent
-    through REPORT_TOOLS is the subagent's text, so it can be the result.
+    Redacted already, as it is cached. A report sent through REPORT_TOOLS is the
+    subagent's text, so it can be the result.
     """
     turns = []
     with open(path, errors="replace") as fh:
@@ -671,11 +865,11 @@ def subagent_turns(path):
                         it = {"type": "text", "text": msg if isinstance(msg, str) else json.dumps(report, indent=2)}
                     items.append(it)
                 # Each line its own text (no id): the result is the last line's, as it always was.
-                claude_steps(turns[-1], {**o, "message": {**m, "content": items, "id": None}}, scrub=str)
+                claude_steps(turns[-1], {**o, "message": {**m, "content": items, "id": None}})
             elif t == "user":
                 txt = text_from_content(c)
                 if txt and txt.strip():
-                    turns.append({"prompt": txt.strip(), "prts": o.get("timestamp") or "", "steps": []})
+                    turns.append({"prompt": redact(txt.strip()), "prts": o.get("timestamp") or "", "steps": []})
     return [e for e in turns if e["prompt"] or e["steps"]]
 
 
@@ -685,13 +879,16 @@ def subagent_entries(transcript_path):
     Their conversations are kept in <session>/subagents/ beside the transcript.
     Those files reach tens of MB and this runs on every reply, so each is parsed
     once and its text cached beside it until its size or mtime changes. The cache
-    is unredacted, as the transcript is; redaction runs on every build.
+    holds it redacted, so no secret the redaction knows is written there, and it is
+    redacted again on every build, by the rules of the day.
     """
     sub_dir = os.path.join(os.path.splitext(transcript_path)[0], "subagents")
     if not os.path.isdir(sub_dir):
         return []
-    # Bump the version whenever subagent_turns changes what it keeps.
-    cache_path = os.path.join(sub_dir, "log-session-cache.v2.json")
+    # It holds text redacted by this file's rules, so it is this file's: another version of
+    # the logger, or an older one's cache, is not read, and goes when this one is written.
+    with open(__file__, "rb") as fh:
+        cache_path = os.path.join(sub_dir, f"log-session-cache.{hashlib.sha256(fh.read()).hexdigest()[:12]}.json")
     try:
         with open(cache_path) as fh:
             cache = json.load(fh)
@@ -723,6 +920,9 @@ def subagent_entries(transcript_path):
             with open(cache_path + ".tmp", "w") as fh:
                 json.dump(fresh, fh)
             os.replace(cache_path + ".tmp", cache_path)
+            for old in glob.glob(os.path.join(glob.escape(sub_dir), "log-session-cache.*.json")):
+                if old != cache_path:
+                    os.remove(old)
         except OSError:
             pass
     return sorted(out, key=lambda s: s[1]["prts"])
@@ -904,15 +1104,15 @@ def is_closed_part(text):
 
 
 def part_keys(text):
-    """The keys (see build_log) of the entries a written part holds. Each entry's text is read by its
-    chars: count, so a prompt that quotes a log entry is still one entry."""
+    """The keys (see build_log) of the entries a written part holds, each with its timestamp. Each
+    entry's text is read by its chars: count, so a prompt that quotes a log entry is still one entry."""
     keys, at = [], 0
     while (m := PART_ENTRY_RE.search(text, at)):
         meta = dict(FRONT_FIELD_RE.findall(m.group(3)))
         attrs = dict(a.split("=", 1) for a in m.group(2).split())
         at = m.end() + int(meta.get("chars") or 0)
         kind = "prompt" if m.group(1) == "PROMPT" else attrs.get("part") if attrs.get("part") in ("tool", "task") else "text"
-        keys.append((m.group(1), attrs.get("subagent", ""), kind, text[m.end():at]))
+        keys.append(((m.group(1), attrs.get("subagent", ""), kind, text[m.end():at]), meta.get("timestamp", "")))
     return keys
 
 
@@ -1004,6 +1204,7 @@ def write_session(transcript_path, project_root, session_id=None, force=False, g
         existing += glob.glob(os.path.join(outdir, f"*_{session_id[:8]}.md"))
     if existing and not force and not grow:
         return None  # already logged (backfill skips), checked before the transcript is read
+    use_local_secrets(project_root)
     exchanges, test_runs, test_files_written = read_exchanges(transcript_path) if found else ([], None, None)
     txt = clean_prompt(prompt.strip()) if isinstance(prompt, str) else None
     if txt and (not exchanges or exchanges[-1]["prompt"] != redact(txt)):
@@ -1032,12 +1233,31 @@ def write_session(transcript_path, project_root, session_id=None, force=False, g
     closed = [p for p in existing if os.path.dirname(p) == outdir and is_closed_part(texts[p] or "")]
     live = [p for p in existing if p not in closed]
     # What the closed parts hold is never written again; the rest fills the parts after them.
-    frozen = Counter(k for p in closed for k in part_keys(texts[p]))
+    # An entry is matched by its text and time, then its text alone (Stop's reply can reach
+    # the transcript at a later time). A part closed under older redaction holds its entries
+    # as that left them, so what is left is matched redacted today's way, then by time alone.
+    left = [k for p in closed for k in part_keys(texts[p])]
+    def held(rest, entry_key, closed_key):
+        pool = {}
+        for i, c in enumerate(left):
+            pool.setdefault(closed_key(c), []).append(i)
+        out, used = [], set()
+        for e in rest:
+            if pool.get(entry_key(e)):
+                used.add(pool[entry_key(e)].pop())
+            else:
+                out.append(e)
+        left[:] = [c for i, c in enumerate(left) if i not in used]
+        return out
+    rest = held(ents, lambda e: (*e[0], e[1] or ""), lambda c: (*c[0], c[1]))
+    if rest and left:
+        rest = held(rest, lambda e: e[0], lambda c: c[0])
+    if rest and left:  # by time too: different lines can redact the same ([code omitted])
+        rest = held(rest, lambda e: (*e[0], e[1] or ""), lambda c: (*c[0][:3], redact(c[0][3]), c[1]))
+    if rest and left:
+        rest = held(rest, lambda e: (*e[0][:3], e[1] or ""), lambda c: (*c[0][:3], c[1]))
     chunks, size = [[]], 0
-    for key, ts, lines in ents:
-        if frozen[key]:
-            frozen[key] -= 1
-            continue
+    for key, ts, lines in rest:
         n = entries_bytes(lines)
         if chunks[-1] and size + n > LOG_BUDGET - HEAD_ROOM:
             chunks.append([])
