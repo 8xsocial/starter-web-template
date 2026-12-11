@@ -88,7 +88,7 @@ def text_from_content(content):
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts, has_tool_result = [], False
+        parts, has_tool_result, has_image = [], False, False
         for it in content:
             if isinstance(it, dict):
                 t = it.get("type")
@@ -96,10 +96,14 @@ def text_from_content(content):
                     parts.append(it.get("text", ""))
                 elif t == "tool_result":
                     has_tool_result = True
+                elif t == "image":
+                    has_image = True
         if parts:
             return "\n".join(parts)
         if has_tool_result:
             return None
+        if has_image:  # Claude Code adds "[Image #1]" text itself; this is for a message with none
+            return "[image]"
     return None
 
 def is_real_prompt(o):
@@ -113,7 +117,7 @@ def is_real_prompt(o):
     c = m.get("content")
     if isinstance(c, list):
         types = [it.get("type") for it in c if isinstance(it, dict)]
-        if "tool_result" in types or "text" not in types:
+        if "tool_result" in types or not {"text", "image"} & set(types):
             return False
     if o.get("origin") is not None and not typed_by_person(o):
         return False  # a finished background task's notice: sent by the harness, not the person
@@ -1484,15 +1488,27 @@ def current_branch(project_root):
     return out.stdout.strip() or None
 
 
+def mention_count(path, needle):
+    """How often a transcript names the repo's path (0 when it cannot be read)."""
+    try:
+        with open(path, "rb") as fh:
+            return sum(len(needle.findall(line)) for line in fh)
+    except OSError:
+        return 0
+
+
 def candidate_transcripts(project_root, min_mentions=MIN_MENTIONS, push=False):
     """Every transcript that plausibly belongs to this repo, with its evidence.
 
     Returns [(path, mentions)] sorted oldest first.
 
     With push, only sessions that ran in this checkout and were last on the branch
-    being pushed: what the pre-push check backfills. A session from another
-    worktree or another branch has its log on that branch, and writing it here as
-    well would block this push and make the two branches conflict when they merge.
+    being pushed, plus sessions launched in a parent folder: what the pre-push
+    check backfills. A session from another worktree or another branch has its log
+    on that branch, and writing it here as well would block this push and make the
+    two branches conflict when they merge. A parent-folder session never ran this
+    repo's hooks, so the push is the only time it gets logged; it is claimed by the
+    same evidence as below, whatever branch (owner's decision, 2026-12-11).
 
     Claude Code stores transcripts under <projects>/<encoded launch dir>.
     Launching the CLI from ~/Documents and working in ~/Documents/8x-moad files
@@ -1521,22 +1537,14 @@ def candidate_transcripts(project_root, min_mentions=MIN_MENTIONS, push=False):
     found = []
     for root in transcript_roots():
         for d in sorted(os.listdir(root)):
-            if d != own and (push or (d not in ancestors and f"-{encoded(name)}" not in d)):
+            if d != own and d not in ancestors and (push or f"-{encoded(name)}" not in d):
                 continue
             for tp in glob.glob(os.path.join(glob.escape(os.path.join(root, d)), "*.jsonl")):
-                if push:
-                    if last_branch(tp) == branch:
-                        found.append((tp, None))
-                elif d == own:
-                    found.append((tp, None))  # its own directory needs no evidence
+                if d == own:
+                    if not push or last_branch(tp) == branch:
+                        found.append((tp, None))  # its own directory needs no evidence
                 elif d in ancestors:
-                    mentions = 0
-                    try:
-                        with open(tp, "rb") as fh:
-                            for line in fh:
-                                mentions += len(needle.findall(line))
-                    except OSError:
-                        continue
+                    mentions = mention_count(tp, needle)
                     if mentions >= min_mentions:
                         found.append((tp, mentions))
                 else:
@@ -1550,12 +1558,17 @@ def candidate_transcripts(project_root, min_mentions=MIN_MENTIONS, push=False):
         cwd = meta.get("cwd") if meta and not meta.get("parent_thread_id") else None
         if not isinstance(cwd, str):
             continue
-        inside = (os.path.realpath(cwd) + "/").startswith(project_root + "/") and git_toplevel(cwd) == project_root
-        if push:  # Codex records the branch once, when the session starts
+        real = os.path.realpath(cwd)
+        inside = (real + "/").startswith(project_root + "/") and git_toplevel(cwd) == project_root
+        if inside:
             git = meta.get("git") if isinstance(meta.get("git"), dict) else {}
-            if inside and git.get("branch") == branch:
+            if not push or git.get("branch") == branch:  # Codex records the branch once, when the session starts
                 found.append((tp, None))
-        elif inside or (not os.path.exists(cwd) and name in cwd.split("/")):
+        elif project_root.startswith(real.rstrip("/") + "/"):  # launched in a parent folder: as Claude's are
+            mentions = mention_count(tp, needle)
+            if mentions >= min_mentions:
+                found.append((tp, mentions))
+        elif not push and not os.path.exists(cwd) and name in cwd.split("/"):
             found.append((tp, None))
 
     return sorted(found, key=lambda pair: os.path.getmtime(pair[0]))
@@ -1636,6 +1649,10 @@ def main():
         tp = cursor_record(data, project_root) if cursor else data.get("transcript_path")
         if not tp or not (os.path.exists(tp) or prompt):
             sys.exit(0)  # nothing to log, exit quietly
+        if cursor and CURSOR_TEXT.get(event) == "tool":
+            # Kept in the journal only: the next reply or prompt writes the log. A rewrite here would
+            # cost a full re-read on every tool call, and dirty the log between a commit and its push.
+            sys.exit(0)
         write_session(tp, project_root, session_id=None if cursor else data.get("session_id"), force=True,
                       prompt=prompt, last_reply=data.get("last_assistant_message") if event == "Stop" and not cursor else None)
     except Exception as e:
