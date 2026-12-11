@@ -11,8 +11,16 @@ This file holds the two things that genuinely are Claude-Code-specific.
 ## Session logs
 
 `.claude-logs/` is tracked, not gitignored — the transcript for the session
-that produced a change belongs on the branch that ships it. Stage it
-immediately before every `git push`, separately from the code commit.
+that produced a change belongs on the branch that ships it. Every agent logs
+there (Claude Code, Codex, Cursor), each log's frontmatter naming it;
+`.codex-logs/` holds older Codex logs. `.claude/log-session.py` writes them,
+the same file in every 8x repo (change it in all of them or none), run by the
+hooks in `.claude/settings.json`, `.codex/hooks.json` and `.cursor/hooks.json`.
+Stage them immediately before every `git push`, separately from the code
+commit: `.githooks/pre-push` backfills this checkout's sessions and refuses
+the push while either directory has uncommitted files (skip once with
+`git push --no-verify`). `python3 .claude/log-session.py --backfill` picks up
+sessions that were never logged, in every worktree and branch.
 
 ## Skills
 

@@ -54,6 +54,7 @@ Follow through on the accounts/landing-page answer immediately, using the exact 
 - `messages/en.json` — `HomePage.title` and `HomePage.description` (the page's copy), and `HomePage.meta.title`/`meta.description` (the search result, 30–60 and 70–160 characters; `pnpm test` checks).
 - `src/lib/seo/site.ts` — `SITE.name`, and `SITE.indexable: false` for an internal-facing project. The rest of `SITE` (profiles, contact, privacy and terms, verification tokens) goes on the step 5 checklist if the user doesn't have it yet. See `docs/rules/seo.md`.
 - Leave `CLAUDE.md`/`AGENTS.md`/`DESIGN.md` alone — none reference the project name.
+- `.claude-logs/`, `.codex-logs/` — the template's own session logs, not this project's: `find .claude-logs .codex-logs -type f ! -name README.md ! -name .gitkeep -delete`.
 
 ## 3.5. Rewrite README.md from template voice to project voice
 
